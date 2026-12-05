@@ -18,12 +18,40 @@
 #include "openvino/op/unsqueeze.hpp"
 #include "openvino/opsets/opset10_decl.hpp"
 #include "openvino/pass/manager.hpp"
+#include "transformations/convert_precision.hpp"
 #include "transformations/fp16_compression/mark_subgraphs_to_keep_in_mixed_precision.hpp"
 
 using namespace testing;
 using namespace ov;
 using namespace std;
 using namespace ov::opset10;
+
+TEST(AlignMixedFP32FP16Types, SharedConstantUsesNormalFP16Compression) {
+    const vector<float> original_values{100000.0f, -100000.0f};
+    auto scale = Constant::create(element::f32, Shape{2}, original_values);
+    auto ordinary_input = make_shared<Parameter>(element::f32, Shape{2, 2});
+    auto sensitive_input = make_shared<Parameter>(element::f32, Shape{2, 2});
+    auto multiply = make_shared<Multiply>(ordinary_input, scale);
+    auto add = make_shared<Add>(ordinary_input, scale);
+    auto sensitive_multiply = make_shared<Multiply>(sensitive_input, scale);
+    auto exp = make_shared<Exp>(sensitive_multiply);
+    auto axes = Constant::create(element::i64, Shape{1}, {1});
+    auto sum = make_shared<ReduceSum>(exp, axes);
+    auto model = make_shared<Model>(OutputVector{multiply, add, sum}, ParameterVector{ordinary_input, sensitive_input});
+
+    pass::Manager manager;
+    manager.register_pass<pass::ConvertPrecision>(element::f32, element::f16, type_to_fuse_map{}, true);
+    manager.run_passes(model);
+
+    auto compressed_scale = as_type_ptr<Constant>(multiply->get_input_node_shared_ptr(1));
+    ASSERT_NE(compressed_scale, nullptr);
+    EXPECT_EQ(compressed_scale->get_element_type(), element::f16);
+    EXPECT_EQ(compressed_scale->cast_vector<float>(), (vector<float>{65504.0f, -65504.0f}));
+    EXPECT_EQ(add->get_input_node_shared_ptr(1), compressed_scale);
+    EXPECT_EQ(sensitive_multiply->get_input_node_shared_ptr(1), scale);
+    EXPECT_EQ(scale->get_element_type(), element::f32);
+    EXPECT_EQ(scale->cast_vector<float>(), original_values);
+}
 
 TEST_F(TransformationTestsF, align_mixed_fp16_fp32_1) {
     {

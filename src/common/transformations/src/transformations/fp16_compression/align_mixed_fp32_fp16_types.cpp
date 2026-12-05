@@ -6,6 +6,7 @@
 
 #include "itt.hpp"
 #include "openvino/core/rt_info.hpp"
+#include "openvino/op/constant.hpp"
 #include "openvino/op/convert.hpp"
 #include "openvino/op/result.hpp"
 #include "openvino/op/util/precision_sensitive_attribute.hpp"
@@ -57,6 +58,8 @@ bool ov::pass::AlignMixedFP32FP16Types::run_on_model(const std::shared_ptr<ov::M
     std::function<bool(const std::shared_ptr<Node>&)> insert_converts_after_if_needed =
         [&](const std::shared_ptr<Node>& node) {
             bool is_changed = false;
+            auto constant = as_type_ptr<v0::Constant>(node);
+            std::shared_ptr<Node> compressible_constant;
             for (const auto& output : node->outputs()) {
                 for (const auto& out_inputs : output.get_target_inputs()) {
                     auto out_node = out_inputs.get_node()->shared_from_this();
@@ -65,11 +68,23 @@ bool ov::pass::AlignMixedFP32FP16Types::run_on_model(const std::shared_ptr<ov::M
                     if (!out_inputs.get_element_type().is_real())
                         continue;
 
+                    auto init_name = node->get_friendly_name() + "_compressed_to_f16";
+                    if (constant && output.get_element_type() == element::f32) {
+                        // Let ConvertPrecision clamp the shared copy as it does for other FP32 constants.
+                        if (!compressible_constant) {
+                            compressible_constant = constant->clone_with_new_inputs({});
+                            copy_runtime_info(constant, compressible_constant);
+                            compressible_constant->set_friendly_name(generate_uniq_name(init_name));
+                        }
+                        out_inputs.replace_source_output(compressible_constant);
+                        is_changed = true;
+                        continue;
+                    }
+
                     // element_type of this convert will be changed automatically to f16 after
                     // ConvertPrecision(f32 -> f16). It's kept here f32 to keep ov::Model validatable
                     auto convert = std::make_shared<v0::Convert>(output, out_inputs.get_element_type());
                     copy_runtime_info(node, convert);
-                    auto init_name = node->get_friendly_name() + "_compressed_to_f16";
                     convert->set_friendly_name(generate_uniq_name(init_name));
                     out_inputs.replace_source_output(convert);
                     pass::disable_constant_folding(convert);
